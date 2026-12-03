@@ -48,18 +48,19 @@ func (w *WriteBuffer) WriteTo(wr io.Writer) (n int64, err error) {
 }
 
 func (w *WriteBuffer) Close() error {
-	// snapshot Writer under the lock; WriteTo/Reset can swap it concurrently
 	w.mu.Lock()
 	writer := w.Writer
-	w.mu.Unlock()
-
-	if closer, ok := writer.(io.Closer); ok {
-		return closer.Close()
-	}
-	w.mu.Lock()
+	closer, _ := writer.(io.Closer)
 	w.closed = true
+	if w.err == nil {
+		w.err = io.ErrClosedPipe
+	}
 	w.done()
 	w.mu.Unlock()
+
+	if closer != nil {
+		return closer.Close()
+	}
 	return nil
 }
 
