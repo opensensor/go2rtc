@@ -4,7 +4,7 @@ import "sync"
 
 var (
 	ready     = make(chan struct{})
-	readyOnce sync.Once
+	readyOnce = &sync.Once{}
 )
 
 func SetReady() {
@@ -16,4 +16,3 @@ func SetReady() {
 func WaitReady() {
 	<-ready
 }
-
