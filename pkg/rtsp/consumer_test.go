@@ -13,16 +13,15 @@ import (
 )
 
 func TestPartialWriteClosesConn(t *testing.T) {
-	defer func(d time.Duration) { Timeout = d }(Timeout)
-	Timeout = 50 * time.Millisecond
-
 	server, client := net.Pipe()
 	defer server.Close()
 	defer client.Close()
 
-	require.NoError(t, client.SetReadDeadline(time.Now().Add(time.Second)))
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(core.ConnDeadline+time.Second)))
 
-	c := &Conn{conn: server, state: StatePlay, playOK: true}
+	c := &Conn{conn: server}
+	c.state.Store(StatePlay)
+	c.playOK.Store(true)
 	codec := &core.Codec{Name: core.CodecH264, ClockRate: 90000, PayloadType: 96}
 	handler := c.packetWriter(codec, 0, 96)
 	packet := &rtp.Packet{
@@ -56,7 +55,7 @@ func TestPartialWriteClosesConn(t *testing.T) {
 
 	select {
 	case <-sent:
-	case <-time.After(time.Second):
+	case <-time.After(core.ConnDeadline + time.Second):
 		t.Fatal("write timeout")
 	}
 
@@ -67,7 +66,7 @@ func TestPartialWriteClosesConn(t *testing.T) {
 
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(core.ConnDeadline + time.Second):
 		t.Fatal("writer did not stop")
 	}
 }

@@ -116,7 +116,7 @@ func TestApiSchemesWaitsForReady(t *testing.T) {
 	oldReady := ready
 	oldReadyOnce := readyOnce
 	ready = make(chan struct{})
-	readyOnce = sync.Once{}
+	readyOnce = &sync.Once{}
 	t.Cleanup(func() {
 		ready = oldReady
 		readyOnce = oldReadyOnce
