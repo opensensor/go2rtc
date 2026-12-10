@@ -79,7 +79,7 @@ func (p *backchannelTestProducer) AddTrack(media *core.Media, codec *core.Codec,
 }
 
 func TestMicrophoneProbe(t *testing.T) {
-	resetTestStreams(t)
+	t.Cleanup(func() { delete(handlers, "backchanneltest") })
 
 	synctest.Test(t, func(t *testing.T) {
 		cam := &backchannelTestProducer{done: make(chan struct{})}

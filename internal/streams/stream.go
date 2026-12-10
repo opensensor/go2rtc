@@ -96,8 +96,7 @@ func (s *Stream) Stop() {
 		_ = consumer.Stop()
 	}
 
-	// With consumers gone their track senders are removed, so stopProducers()
-	// will now find no active senders and will close the RTSP source.
+	// Stop producers even if they still have attached tracks.
 	s.mu.Lock()
 	for _, producer := range s.producers {
 		producer.stop()
