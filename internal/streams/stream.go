@@ -96,8 +96,7 @@ func (s *Stream) Stop() {
 		_ = consumer.Stop()
 	}
 
-	// With consumers gone their track senders are removed, so stopProducers()
-	// will now find no active senders and will close the RTSP source.
+	// Stop producers even if they still have attached tracks.
 	s.mu.Lock()
 	for _, producer := range s.producers {
 		producer.stop()
@@ -124,27 +123,17 @@ func (s *Stream) RemoveProducer(prod core.Producer) {
 }
 
 func (s *Stream) stopProducers() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	if s.pending.Load() > 0 {
 		log.Trace().Msg("[streams] skip stop pending producer")
 		return
 	}
 
-	s.mu.Lock()
-producers:
 	for _, producer := range s.producers {
-		for _, track := range producer.receivers {
-			if len(track.Senders()) > 0 {
-				continue producers
-			}
-		}
-		for _, track := range producer.senders {
-			if len(track.Senders()) > 0 {
-				continue producers
-			}
-		}
-		producer.stop()
+		producer.stopUnused()
 	}
-	s.mu.Unlock()
 }
 
 func (s *Stream) MarshalJSON() ([]byte, error) {

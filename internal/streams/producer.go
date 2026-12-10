@@ -3,6 +3,7 @@ package streams
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -210,6 +211,10 @@ func (p *Producer) reconnect(workerID, retry int) {
 		return
 	}
 
+	// Do not restore backchannel tracks from disconnected consumers.
+	// Otherwise a reconnect may reserve the camera speaker again.
+	p.pruneSenders()
+
 	for _, media := range conn.GetMedias() {
 		switch media.Direction {
 		case core.DirectionRecvonly:
@@ -249,10 +254,51 @@ func (p *Producer) reconnect(workerID, retry int) {
 	go p.worker(conn, workerID)
 }
 
-func (p *Producer) stop() {
+// pruneSenders forgets backchannel tracks that no longer have downstream senders.
+// The producer may outlive the consumer, for example during continuous recording.
+// Caller holds p.mu.
+func (p *Producer) pruneSenders() {
+	p.senders = slices.DeleteFunc(p.senders, func(track *core.Receiver) bool {
+		return len(track.Senders()) == 0
+	})
+}
+
+// stopUnused checks and stops the producer under the same lock as reconnect,
+// which can replace receivers and restore backchannel tracks.
+func (p *Producer) stopUnused() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	// Clean up disconnected microphones even if the stream still has viewers.
+	p.pruneSenders()
+
+	// TODO: Replace this workaround with proper track lifecycle management.
+	// Currently used to release unused RTSP backchannel sessions.
+	if conn, ok := p.conn.(interface{ StopUnusedTracks() }); ok {
+		conn.StopUnusedTracks()
+	}
+
+	// An active backchannel alone is enough to keep the producer running.
+	if len(p.senders) > 0 {
+		return
+	}
+
+	for _, track := range p.receivers {
+		if len(track.Senders()) > 0 {
+			return
+		}
+	}
+
+	p.stopLocked()
+}
+
+func (p *Producer) stop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.stopLocked()
+}
+
+func (p *Producer) stopLocked() {
 	switch p.state {
 	case stateExternal:
 		log.Trace().Msgf("[streams] skip stop external producer")
