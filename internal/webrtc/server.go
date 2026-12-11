@@ -72,6 +72,11 @@ func syncHandler(w http.ResponseWriter, r *http.Request) {
 // 2. application/sdp - receive/response SDP via WebRTC-HTTP Egress Protocol (WHEP)
 // 3. other - receive/response raw SDP
 func outputWebRTC(w http.ResponseWriter, r *http.Request) {
+	lease, err := mediaauth.Acquire(r)
+	if err != nil {
+		http.Error(w, "Media authority denied", http.StatusForbidden)
+		return
+	}
 	u := r.URL.Query().Get("src")
 	stream := streams.Get(u)
 	if stream == nil {
@@ -133,11 +138,6 @@ func outputWebRTC(w http.ResponseWriter, r *http.Request) {
 		desc = "webrtc/post"
 	}
 
-	lease, err := mediaauth.Acquire(r)
-	if err != nil {
-		http.Error(w, "Media authority denied", http.StatusForbidden)
-		return
-	}
 	answer, err := exchangeSDP(stream, offer, desc, r.UserAgent(), lease)
 	if lease != nil {
 		w.Header().Set(mediaauth.PolicyHeader, "1")

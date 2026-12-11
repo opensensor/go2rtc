@@ -34,10 +34,60 @@ func (c *Conn) Auth(username, password string) {
 }
 
 func (c *Conn) Accept() error {
+	return c.accept(nil)
+}
+
+// AcceptPlayback restricts negotiations to one authenticated egress stream.
+func (c *Conn) AcceptPlayback(authorize func(*tcp.Request) bool) error {
+	return c.accept(authorize)
+}
+
+func (c *Conn) accept(authorize func(*tcp.Request) bool) error {
+	described := false
 	for {
 		req, err := c.ReadRequest()
 		if err != nil {
 			return err
+		}
+
+		if authorize != nil {
+			status := ""
+			switch req.Method {
+			case MethodOptions, MethodTeardown:
+			case MethodDescribe:
+				if described {
+					status = "455 Method Not Valid in This State"
+				} else if !authorize(req) {
+					status = "401 Unauthorized"
+				} else {
+					described = true
+					c.URL = req.URL
+					c.UserAgent = req.Header.Get("User-Agent")
+				}
+			case MethodSetup:
+				if !described {
+					status = "455 Method Not Valid in This State"
+				}
+			case MethodPlay:
+				if !described || c.session == "" {
+					status = "455 Method Not Valid in This State"
+				}
+			default:
+				status = "405 Method Not Allowed"
+			}
+			if status != "" {
+				res := &tcp.Response{Status: status, Request: req}
+				if status == "401 Unauthorized" {
+					res.Header = map[string][]string{"Www-Authenticate": {`Basic realm="LightNVR playback"`}}
+				}
+				if err = c.WriteResponse(res); err != nil {
+					return err
+				}
+				if status == "401 Unauthorized" && req.Header.Get("Authorization") == "" {
+					continue
+				}
+				return FailedAuth
+			}
 		}
 
 		if c.URL == nil {
@@ -68,10 +118,12 @@ func (c *Conn) Accept() error {
 		// Sender: OPTIONS > ANNOUNCE > SETUP... > RECORD > TEARDOWN
 		switch req.Method {
 		case MethodOptions:
+			methods := "OPTIONS, SETUP, TEARDOWN, DESCRIBE, PLAY, PAUSE, ANNOUNCE, RECORD"
+			if authorize != nil {
+				methods = "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN"
+			}
 			res := &tcp.Response{
-				Header: map[string][]string{
-					"Public": {"OPTIONS, SETUP, TEARDOWN, DESCRIBE, PLAY, PAUSE, ANNOUNCE, RECORD"},
-				},
+				Header:  map[string][]string{"Public": {methods}},
 				Request: req,
 			}
 			if err = c.WriteResponse(res); err != nil {

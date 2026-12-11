@@ -16,7 +16,7 @@ func handlerWSMSE(tr *ws.Transport, msg *ws.Message) error {
 	if err != nil {
 		return err
 	}
-	stream, _ := streams.GetOrPatch(tr.Request.URL.Query())
+	stream := wsPlaybackStream(tr, lease)
 	if stream == nil {
 		return errors.New(api.StreamNotFound)
 	}
@@ -53,7 +53,7 @@ func handlerWSMP4(tr *ws.Transport, msg *ws.Message) error {
 	if err != nil {
 		return err
 	}
-	stream, _ := streams.GetOrPatch(tr.Request.URL.Query())
+	stream := wsPlaybackStream(tr, lease)
 	if stream == nil {
 		return errors.New(api.StreamNotFound)
 	}
@@ -82,4 +82,13 @@ func handlerWSMP4(tr *ws.Transport, msg *ws.Message) error {
 	})
 
 	return nil
+}
+
+func wsPlaybackStream(tr *ws.Transport, lease *mediaauth.Lease) *streams.Stream {
+	query := tr.Request.URL.Query()
+	if lease != nil {
+		return streams.Get(query.Get("src"))
+	}
+	stream, _ := streams.GetOrPatch(query)
+	return stream
 }

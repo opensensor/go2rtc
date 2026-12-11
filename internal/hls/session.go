@@ -14,6 +14,8 @@ import (
 type Session struct {
 	cons     core.Consumer
 	id       string
+	token    string
+	query    string
 	template string
 	init     []byte
 	buffer   []byte
@@ -22,10 +24,15 @@ type Session struct {
 	mu       sync.Mutex
 }
 
-func NewSession(cons core.Consumer) *Session {
+func NewSession(cons core.Consumer, token string) *Session {
 	s := &Session{
-		id:   core.RandString(8, 62),
-		cons: cons,
+		id:    core.RandString(8, 62),
+		cons:  cons,
+		token: token,
+	}
+	s.query = "id=" + s.id
+	if token != "" {
+		s.query += "&lease=" + token
 	}
 
 	// two segments important for Chromecast
@@ -34,20 +41,20 @@ func NewSession(cons core.Consumer) *Session {
 #EXT-X-VERSION:6
 #EXT-X-TARGETDURATION:1
 #EXT-X-MEDIA-SEQUENCE:%d
-#EXT-X-MAP:URI="init.mp4?id=` + s.id + `"
+#EXT-X-MAP:URI="init.mp4?` + s.query + `"
 #EXTINF:0.500,
-segment.m4s?id=` + s.id + `&n=%d
+segment.m4s?` + s.query + `&n=%d
 #EXTINF:0.500,
-segment.m4s?id=` + s.id + `&n=%d`
+segment.m4s?` + s.query + `&n=%d`
 	} else {
 		s.template = `#EXTM3U
 #EXT-X-VERSION:3
 #EXT-X-TARGETDURATION:1
 #EXT-X-MEDIA-SEQUENCE:%d
 #EXTINF:0.500,
-segment.ts?id=` + s.id + `&n=%d
+segment.ts?` + s.query + `&n=%d
 #EXTINF:0.500,
-segment.ts?id=` + s.id + `&n=%d`
+segment.ts?` + s.query + `&n=%d`
 	}
 
 	return s
@@ -79,11 +86,14 @@ func (s *Session) Main() []byte {
 	// bandwidth important for Safari, codecs useful for smooth playback
 	return []byte(`#EXTM3U
 #EXT-X-STREAM-INF:BANDWIDTH=192000,CODECS="` + codecs + `"
-hls/playlist.m3u8?id=` + s.id)
+hls/playlist.m3u8?` + s.query)
 }
 
 func (s *Session) Playlist() []byte {
-	return []byte(fmt.Sprintf(s.template, s.seq, s.seq, s.seq+1))
+	s.mu.Lock()
+	seq := s.seq
+	s.mu.Unlock()
+	return []byte(fmt.Sprintf(s.template, seq, seq, seq+1))
 }
 
 func (s *Session) Init() (init []byte) {

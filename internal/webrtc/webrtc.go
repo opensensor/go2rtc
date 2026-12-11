@@ -3,6 +3,7 @@ package webrtc
 import (
 	"errors"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -107,6 +108,7 @@ func Init() {
 
 	// sync WebRTC server (two API versions)
 	api.HandleFunc("api/webrtc", syncHandler)
+	api.HandlePlayback("api/webrtc", http.MethodPost, "src", nil, outputWebRTC)
 
 	// WebRTC client
 	streams.HandleFunc("webrtc", streamsHandler)
@@ -128,7 +130,11 @@ func asyncHandler(tr *ws.Transport, msg *ws.Message) (err error) {
 
 	query := tr.Request.URL.Query()
 	if name := query.Get("src"); name != "" {
-		stream, _ = streams.GetOrPatch(query)
+		if lease == nil {
+			stream, _ = streams.GetOrPatch(query)
+		} else {
+			stream = streams.Get(name)
+		}
 		mode = core.ModePassiveConsumer
 		log.Debug().Str("src", name).Msg("[webrtc] new consumer")
 	} else if name = query.Get("dst"); name != "" {
