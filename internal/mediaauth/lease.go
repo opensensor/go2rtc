@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -23,6 +24,47 @@ const PolicyHeader = "X-LightNVR-Media-Policy"
 const Interval = 5 * time.Second
 
 var Port int
+var PlaybackTLS bool
+
+type playbackContextKey struct{}
+
+func PlaybackRequest(r *http.Request) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), playbackContextKey{}, true))
+}
+
+func IsPlayback(r *http.Request) bool {
+	return r.Context().Value(playbackContextKey{}) == true
+}
+
+func ValidPlaybackToken(token string) bool {
+	return Enabled() && tokenPattern.MatchString(token)
+}
+
+func ListenPlayback(address string) (net.Listener, error) {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil || !Enabled() || !net.ParseIP(host).IsLoopback() {
+		return nil, errors.New("playback requires a loopback listener and media authority")
+	}
+	return net.Listen("tcp", address)
+}
+
+func AcquirePlayback(token, source string) (*Lease, error) {
+	if !ValidPlaybackToken(token) || source == "" {
+		return nil, errors.New("playback lease required")
+	}
+	scheme := "http"
+	if PlaybackTLS {
+		scheme = "https"
+	}
+	l := &Lease{token: token, source: source, scheme: scheme, port: Port, playback: true}
+	rights, err := l.check()
+	if err != nil {
+		return nil, err
+	}
+	l.rights = rights
+	return l, nil
+}
+
 var tokenPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 var client = &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	Transport: &http.Transport{Proxy: nil, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, MaxIdleConnsPerHost: 16}}
@@ -38,10 +80,14 @@ type Lease struct {
 	token, source, scheme string
 	port                  int
 	rights                Rights
+	playback              bool
 }
 
 func Enabled() bool { return Port > 0 }
 func Acquire(r *http.Request) (*Lease, error) {
+	if IsPlayback(r) {
+		return AcquirePlayback(r.Header.Get(Header), r.URL.Query().Get("src"))
+	}
 	if !Enabled() {
 		return nil, nil
 	}
@@ -67,6 +113,9 @@ func (l *Lease) check() (Rights, error) {
 		return Rights{}, err
 	}
 	r.Header.Set(Header, l.token)
+	if l.playback {
+		r.Header.Set("X-LightNVR-Direct-Playback", "1")
+	}
 	res, err := client.Do(r)
 	if err != nil {
 		return Rights{}, errors.New("media authority unavailable")
@@ -75,6 +124,9 @@ func (l *Lease) check() (Rights, error) {
 	var rights Rights
 	if res.StatusCode != 200 || json.NewDecoder(io.LimitReader(res.Body, 1024)).Decode(&rights) != nil || !rights.View {
 		return Rights{}, errors.New("media authority denied")
+	}
+	if l.playback {
+		rights.Talk = false
 	}
 	return rights, nil
 }

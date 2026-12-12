@@ -125,6 +125,11 @@ func main() {
 		}
 	}
 
+	// Give the configured ICE TCP and other primary listeners first use of
+	// their ports. A conflicting playback bind then fails independently.
+	api.StartPlayback()
+	rtsp.StartPlayback()
+
 	streams.SetReady()
 
 	shell.RunUntilSignal()
