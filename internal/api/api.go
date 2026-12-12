@@ -61,9 +61,7 @@ func Init() {
 	ReadOnly = cfg.Mod.ReadOnly
 	mediaauth.Port = cfg.Mod.MediaAuthorityPort
 	mediaauth.PlaybackTLS = cfg.Mod.PlaybackAuthorityTLS
-	if cfg.Mod.PlaybackListen != "" {
-		go listenPlayback(cfg.Mod.PlaybackListen)
-	}
+	playbackAddress = cfg.Mod.PlaybackListen
 	app.ConfigReadOnly = ReadOnly
 	app.Info["read_only"] = ReadOnly
 

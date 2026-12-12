@@ -45,9 +45,8 @@ func Init() {
 		defaultMedias = ParseQuery(query)
 	}
 
-	if conf.Mod.PlaybackListen != "" {
-		go listenPlayback(conf.Mod.PlaybackListen, conf.Mod.PacketSize)
-	}
+	playbackAddress = conf.Mod.PlaybackListen
+	playbackPacketSize = conf.Mod.PacketSize
 
 	// RTSP server support
 	address := conf.Mod.Listen

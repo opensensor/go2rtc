@@ -12,6 +12,15 @@ import (
 	"github.com/AlexxIT/go2rtc/pkg/tcp"
 )
 
+var playbackAddress string
+var playbackPacketSize uint16
+
+func StartPlayback() {
+	if playbackAddress != "" {
+		go listenPlayback(playbackAddress, playbackPacketSize)
+	}
+}
+
 func listenPlayback(address string, packetSize uint16) {
 	ln, err := mediaauth.ListenPlayback(address)
 	if err != nil {

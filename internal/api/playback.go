@@ -14,6 +14,14 @@ var playback = http.NewServeMux()
 
 const playbackPrefix = "/go2rtc-playback/"
 
+var playbackAddress string
+
+func StartPlayback() {
+	if playbackAddress != "" {
+		go listenPlayback(playbackAddress)
+	}
+}
+
 func listenPlayback(address string) {
 	ln, err := mediaauth.ListenPlayback(address)
 	if err != nil {
