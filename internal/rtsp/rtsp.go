@@ -18,11 +18,12 @@ import (
 func Init() {
 	var conf struct {
 		Mod struct {
-			Listen       string `yaml:"listen" json:"listen"`
-			Username     string `yaml:"username" json:"-"`
-			Password     string `yaml:"password" json:"-"`
-			DefaultQuery string `yaml:"default_query" json:"default_query"`
-			PacketSize   uint16 `yaml:"pkt_size" json:"pkt_size,omitempty"`
+			Listen         string `yaml:"listen" json:"listen"`
+			Username       string `yaml:"username" json:"-"`
+			Password       string `yaml:"password" json:"-"`
+			DefaultQuery   string `yaml:"default_query" json:"default_query"`
+			PlaybackListen string `yaml:"playback_listen" json:"-"`
+			PacketSize     uint16 `yaml:"pkt_size" json:"pkt_size,omitempty"`
 		} `yaml:"rtsp"`
 	}
 
@@ -40,6 +41,13 @@ func Init() {
 	streams.HandleFunc("rtsps", rtspHandler)
 	streams.HandleFunc("rtspx", rtspHandler)
 
+	if query, err := url.ParseQuery(conf.Mod.DefaultQuery); err == nil {
+		defaultMedias = ParseQuery(query)
+	}
+
+	playbackAddress = conf.Mod.PlaybackListen
+	playbackPacketSize = conf.Mod.PacketSize
+
 	// RTSP server support
 	address := conf.Mod.Listen
 	if address == "" {
@@ -55,10 +63,6 @@ func Init() {
 	_, Port, _ = net.SplitHostPort(address)
 
 	log.Info().Str("addr", address).Msg("[rtsp] listen")
-
-	if query, err := url.ParseQuery(conf.Mod.DefaultQuery); err == nil {
-		defaultMedias = ParseQuery(query)
-	}
 
 	go func() {
 		for {

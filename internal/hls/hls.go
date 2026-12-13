@@ -1,6 +1,7 @@
 package hls
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"sync"
 	"time"
@@ -29,6 +30,12 @@ func Init() {
 	api.HandleFunc("api/hls/init.mp4", handlerInit)
 	api.HandleFunc("api/hls/segment.m4s", handlerSegmentMP4)
 
+	api.HandlePlayback("api/stream.m3u8", http.MethodGet, "src", []string{"mp4", "video", "audio"}, handlerStream)
+	api.HandlePlayback("api/hls/playlist.m3u8", http.MethodGet, "id", nil, handlerPlaylist)
+	api.HandlePlayback("api/hls/segment.ts", http.MethodGet, "id", []string{"n"}, handlerSegmentTS)
+	api.HandlePlayback("api/hls/init.mp4", http.MethodGet, "id", nil, handlerInit)
+	api.HandlePlayback("api/hls/segment.m4s", http.MethodGet, "id", []string{"n"}, handlerSegmentMP4)
+
 	ws.HandleFunc("hls", handlerWSHLS)
 }
 
@@ -50,6 +57,11 @@ func handlerStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	lease, err := mediaauth.Acquire(r)
+	if err != nil {
+		http.Error(w, "Media authority denied", http.StatusForbidden)
+		return
+	}
 	src := r.URL.Query().Get("src")
 	stream := streams.Get(src)
 	if stream == nil {
@@ -57,11 +69,6 @@ func handlerStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	lease, err := mediaauth.Acquire(r)
-	if err != nil {
-		http.Error(w, "Media authority denied", http.StatusForbidden)
-		return
-	}
 	if lease != nil {
 		w.Header().Set(mediaauth.PolicyHeader, "1")
 	}
@@ -88,7 +95,11 @@ func handlerStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	session := NewSession(cons)
+	token := ""
+	if mediaauth.IsPlayback(r) {
+		token = r.Header.Get(mediaauth.Header)
+	}
+	session := NewSession(cons, token)
 	var cleanupOnce sync.Once
 	cleanup := func() {
 		cleanupOnce.Do(func() {
@@ -121,10 +132,7 @@ func handlerPlaylist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sid := r.URL.Query().Get("id")
-	sessionsMu.RLock()
-	session := sessions[sid]
-	sessionsMu.RUnlock()
+	session := sessionForRequest(r)
 	if session == nil {
 		http.NotFound(w, r)
 		return
@@ -144,10 +152,7 @@ func handlerSegmentTS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sid := r.URL.Query().Get("id")
-	sessionsMu.RLock()
-	session := sessions[sid]
-	sessionsMu.RUnlock()
+	session := sessionForRequest(r)
 	if session == nil {
 		http.NotFound(w, r)
 		return
@@ -176,10 +181,7 @@ func handlerInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sid := r.URL.Query().Get("id")
-	sessionsMu.RLock()
-	session := sessions[sid]
-	sessionsMu.RUnlock()
+	session := sessionForRequest(r)
 	if session == nil {
 		http.NotFound(w, r)
 		return
@@ -206,12 +208,7 @@ func handlerSegmentMP4(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	query := r.URL.Query()
-
-	sid := query.Get("id")
-	sessionsMu.RLock()
-	session := sessions[sid]
-	sessionsMu.RUnlock()
+	session := sessionForRequest(r)
 	if session == nil {
 		http.NotFound(w, r)
 		return
@@ -229,4 +226,18 @@ func handlerSegmentMP4(w http.ResponseWriter, r *http.Request) {
 	if _, err := w.Write(data); err != nil {
 		log.Error().Err(err).Caller().Send()
 	}
+}
+
+func sessionForRequest(r *http.Request) *Session {
+	sid := r.URL.Query().Get("id")
+	sessionsMu.RLock()
+	session := sessions[sid]
+	sessionsMu.RUnlock()
+	if session == nil || (session.token != "") != mediaauth.IsPlayback(r) {
+		return nil
+	}
+	if session.token != "" && subtle.ConstantTimeCompare([]byte(session.token), []byte(r.Header.Get(mediaauth.Header))) != 1 {
+		return nil
+	}
+	return session
 }

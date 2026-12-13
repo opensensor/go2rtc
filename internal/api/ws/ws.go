@@ -31,6 +31,7 @@ func Init() {
 	initWS(cfg.Mod.Origin)
 
 	api.HandleFunc("api/ws", apiWS)
+	api.HandlePlayback("api/ws", http.MethodGet, "src", nil, apiWS)
 }
 
 var log zerolog.Logger
