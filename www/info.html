@@ -169,7 +169,7 @@
         const indentStr = '<span class="json-indent"></span>'.repeat(indent);
         let html = '';
 
-        if (obj === null) return `<span class="json-null">null</span>`;
+        if (obj === null) return '<span class="json-null">null</span>';
         if (typeof obj === 'string') return `<span class="json-string">"${escapeHtml(obj)}"</span>`;
         if (typeof obj === 'number') return `<span class="json-number">${obj}</span>`;
         if (typeof obj === 'boolean') return `<span class="json-boolean">${obj}</span>`;

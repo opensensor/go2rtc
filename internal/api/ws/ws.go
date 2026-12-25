@@ -2,6 +2,7 @@ package ws
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -13,7 +14,7 @@ import (
 	"github.com/AlexxIT/go2rtc/internal/app"
 	"github.com/AlexxIT/go2rtc/internal/mediaauth"
 	"github.com/AlexxIT/go2rtc/pkg/creds"
-	"github.com/gorilla/websocket"
+	"github.com/AlexxIT/go2rtc/pkg/xnet/websocket"
 	"github.com/rs/zerolog"
 )
 
@@ -66,15 +67,12 @@ func HandleFunc(msgType string, handler WSHandler) {
 var wsHandlers = make(map[string]WSHandler)
 
 func initWS(origin string) {
-	wsUp = &websocket.Upgrader{
-		ReadBufferSize:  4096,       // for SDP
-		WriteBufferSize: 512 * 1024, // 512K
-	}
+	wsCheckOrigin = nil
 
 	switch origin {
 	case "":
 		// same origin + ignore port
-		wsUp.CheckOrigin = func(r *http.Request) bool {
+		wsCheckOrigin = func(r *http.Request) bool {
 			origin := r.Header["Origin"]
 			if len(origin) == 0 {
 				return true
@@ -95,7 +93,7 @@ func initWS(origin string) {
 		}
 	case "*":
 		// any origin
-		wsUp.CheckOrigin = func(r *http.Request) bool {
+		wsCheckOrigin = func(r *http.Request) bool {
 			return true
 		}
 	}
@@ -111,12 +109,14 @@ func apiWS(w http.ResponseWriter, r *http.Request) {
 	if lease != nil {
 		headers.Set(mediaauth.PolicyHeader, "1")
 	}
-	ws, err := wsUp.Upgrade(w, r, headers)
+	ws, err := websocket.UpgradeWithHeaders(w, r, wsCheckOrigin, headers)
 	if err != nil {
 		origin := r.Header.Get("Origin")
 		log.Error().Err(err).Caller().Msgf("host=%s origin=%s", r.Host, origin)
 		return
 	}
+
+	ws.MaxMessageBytes = 1 << 20
 
 	tr := &Transport{Request: r}
 	stopLease := lease.Watch(func() { _ = ws.Close() })
@@ -134,7 +134,8 @@ func apiWS(w http.ResponseWriter, r *http.Request) {
 	for {
 		msg := new(Message)
 		if err = ws.ReadJSON(msg); err != nil {
-			if !websocket.IsCloseError(err, websocket.CloseNoStatusReceived) {
+			var closeErr *websocket.CloseError
+			if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseNoStatusReceived {
 				log.Trace().Err(err).Caller().Send()
 			}
 			_ = ws.Close()
@@ -164,7 +165,7 @@ func apiWS(w http.ResponseWriter, r *http.Request) {
 	tr.Close()
 }
 
-var wsUp *websocket.Upgrader
+var wsCheckOrigin func(*http.Request) bool
 
 type Transport struct {
 	Request *http.Request

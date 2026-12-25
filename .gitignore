@@ -20,8 +20,10 @@ go2rtc_win*
 
 .DS_Store
 
-website/.vitepress/cache
-website/.vitepress/dist
+/website/cache/
+/website/dist/
+
+*.patch
 
 node_modules
 package-lock.json

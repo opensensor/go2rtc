@@ -1,13 +1,14 @@
 package streams
 
 import (
+	"errors"
 	"net/url"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/probe"
-	"github.com/stretchr/testify/require"
 )
 
 type addConsumerTestProducer struct {
@@ -50,9 +51,9 @@ func TestAddConsumerProducerAddedConcurrently(t *testing.T) {
 		{Kind: core.KindAudio, Direction: core.DirectionSendonly},
 	}
 
-	require.NotPanics(t, func() {
-		require.Error(t, stream.AddConsumer(cons))
-	})
+	if err := stream.AddConsumer(cons); err == nil {
+		t.Fatal("AddConsumer succeeded without a matching producer")
+	}
 }
 
 type backchannelTestProducer struct {
@@ -79,7 +80,7 @@ func (p *backchannelTestProducer) AddTrack(media *core.Media, codec *core.Codec,
 }
 
 func TestMicrophoneProbe(t *testing.T) {
-	t.Cleanup(func() { delete(handlers, "backchanneltest") })
+	resetTestStreams(t)
 
 	synctest.Test(t, func(t *testing.T) {
 		cam := &backchannelTestProducer{done: make(chan struct{})}
@@ -131,4 +132,54 @@ func TestMicrophoneProbe(t *testing.T) {
 			t.Fatal("consumer microphone is not connected")
 		}
 	})
+}
+
+func TestAddConsumerForProducer(t *testing.T) {
+	resetTestStreams(t)
+
+	cam := &backchannelTestProducer{done: make(chan struct{})}
+	cam.Medias = []*core.Media{
+		{Kind: core.KindAudio, Direction: core.DirectionRecvonly, Codecs: []*core.Codec{{Name: core.CodecPCMA, ClockRate: 8000}}},
+	}
+	HandleFunc("nested", func(source string) (core.Producer, error) {
+		if source != "nested:camera" {
+			return nil, errors.New("unexpected recursive dial")
+		}
+		return cam, nil
+	})
+	s := NewStream([]string{"nested:camera", "nested:ffmpeg"})
+	p := s.producers[1]
+	cons := probe.Create("nut", url.Values{"audio": {""}})
+	cons.SetSource("nested:ffmpeg")
+
+	// Reconnect holds the outer producer lock without a pending consumer.
+	// Attaching its input must not try to stop the outer producer inline.
+	p.mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.AddConsumerForProducer(cons, nil)
+	}()
+
+	select {
+	case err := <-done:
+		p.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		p.mu.Unlock()
+		t.Fatal("nested consumer blocked on producer lock")
+	}
+	if len(cons.Senders) != 1 {
+		s.RemoveConsumer(cons)
+		t.Fatal("input track not attached")
+	}
+
+	// The input is removed by a goroutine independent of the output
+	// producer. It can wait for producer locks without blocking reconnect.
+	s.RemoveConsumer(cons)
+	_, consumers := s.snapshot()
+	if len(consumers) != 0 || cons.Senders[0].State() != "closed" {
+		t.Fatal("input not detached")
+	}
 }

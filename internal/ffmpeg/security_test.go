@@ -65,12 +65,7 @@ func TestFFmpegValidationAppliesBeforeRegistration(t *testing.T) {
 
 func TestFFmpegMissingStreamCannotBecomeLocalFile(t *testing.T) {
 	require.NoError(t, streams.Validate("ffmpeg:passwd#video=h264"))
-	args := parseArgsMode("passwd#video=h264", true).Argv()
-	for i, arg := range args {
-		if arg == "-i" {
-			require.Contains(t, args[i+1], "rtsp://127.0.0.1:")
-		}
-	}
+	require.Nil(t, parseArgsMode("passwd#video=h264", true))
 }
 
 func TestFFmpegAcceptsLightNVRCodecTemplates(t *testing.T) {

@@ -68,7 +68,8 @@ func TestMediaAuthorityPackets(t *testing.T) {
 				request.Header.Set(mediaauth.Header, "11111111-1111-4111-8111-111111111111")
 				_, err := mediaauth.Acquire(request)
 				require.NoError(t, err)
-				api, err := rtc.NewAPI()
+				// Keep the two in-process peers independent of host ICE interfaces.
+				api, err := rtc.NewServerAPI("", "", &rtc.Filters{Loopback: true, IPs: []string{"127.0.0.1"}, Networks: []string{"udp4"}})
 				require.NoError(t, err)
 				PeerConnection = func(bool) (*pion.PeerConnection, error) { return api.NewPeerConnection(pion.Configuration{}) }
 				browser, err := api.NewPeerConnection(pion.Configuration{})

@@ -2,6 +2,7 @@ package streams
 
 import (
 	"encoding/json"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -50,15 +51,33 @@ func NewStream(source any) *Stream {
 	}
 }
 
+// getProducers returns a stable slice without holding the stream lock during
+// producer operations, which may themselves acquire locks or perform I/O.
+func (s *Stream) getProducers() []*Producer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.producers)
+}
+
+func (s *Stream) snapshot() ([]*Producer, []core.Consumer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.producers), slices.Clone(s.consumers)
+}
+
 func (s *Stream) Sources() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	sources := make([]string, 0, len(s.producers))
 	for _, prod := range s.producers {
-		sources = append(sources, prod.url)
+		sources = append(sources, prod.source())
 	}
 	return sources
 }
 
 func (s *Stream) SetSource(source string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, prod := range s.producers {
 		prod.SetSource(source)
 	}
@@ -97,11 +116,9 @@ func (s *Stream) Stop() {
 	}
 
 	// Stop producers even if they still have attached tracks.
-	s.mu.Lock()
-	for _, producer := range s.producers {
+	for _, producer := range s.getProducers() {
 		producer.stop()
 	}
-	s.mu.Unlock()
 }
 
 func (s *Stream) AddProducer(prod core.Producer) {
@@ -114,7 +131,7 @@ func (s *Stream) AddProducer(prod core.Producer) {
 func (s *Stream) RemoveProducer(prod core.Producer) {
 	s.mu.Lock()
 	for i, producer := range s.producers {
-		if producer.conn == prod {
+		if producer.connection() == prod {
 			s.producers = append(s.producers[:i], s.producers[i+1:]...)
 			break
 		}
@@ -123,26 +140,30 @@ func (s *Stream) RemoveProducer(prod core.Producer) {
 }
 
 func (s *Stream) stopProducers() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if s.pending.Load() > 0 {
 		log.Trace().Msg("[streams] skip stop pending producer")
 		return
 	}
 
-	for _, producer := range s.producers {
-		producer.stopUnused()
+	// Never hold the stream lock while waiting for a producer lock. A
+	// producer may be attaching its own input consumer during Dial.
+	for _, producer := range s.getProducers() {
+		producer.mu.Lock()
+		if s.pending.Load() == 0 {
+			producer.stopUnusedLocked()
+		}
+		producer.mu.Unlock()
 	}
 }
 
 func (s *Stream) MarshalJSON() ([]byte, error) {
+	producers, consumers := s.snapshot()
 	var info = struct {
 		Producers []*Producer     `json:"producers"`
 		Consumers []core.Consumer `json:"consumers"`
 	}{
-		Producers: s.producers,
-		Consumers: s.consumers,
+		Producers: producers,
+		Consumers: consumers,
 	}
 	return json.Marshal(info)
 }
