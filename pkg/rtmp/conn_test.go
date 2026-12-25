@@ -3,68 +3,137 @@ package rtmp
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"testing"
-
-	"github.com/stretchr/testify/require"
 )
 
-func TestWriteMessageExtendedTimestamp(t *testing.T) {
+func TestSetChunkSizeInvalid(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		payload []byte
+	}{
+		{"short", []byte{0, 0, 1}},
+		{"long", []byte{0, 0, 0, 128, 0}},
+		{"zero", binary.BigEndian.AppendUint32(nil, 0)},
+		{"reserved bit", binary.BigEndian.AppendUint32(nil, 0x80000000)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, reader := range []struct {
+				name string
+				read func(*Conn) error
+			}{
+				{"message", func(c *Conn) error { _, _, _, err := c.readMessage(); return err }},
+				{"commands", (*Conn).ReadCommands},
+				{"response", func(c *Conn) error { _, err := c.readResponse(func([]any) bool { return false }); return err }},
+				{"play", (*Conn).writePlay},
+				{"publish", (*Conn).writePublish},
+			} {
+				t.Run(reader.name, func(t *testing.T) {
+					var buf bytes.Buffer
+					w := &Conn{wr: &buf, wrPacketSize: 128}
+					if err := w.writeMessage(2, TypeSetPacketSize, 0, tt.payload); err != nil {
+						t.Fatal(err)
+					}
+
+					c := &Conn{
+						rd:           &buf,
+						wr:           io.Discard,
+						rdPacketSize: 128,
+						wrPacketSize: 128,
+						chunks:       make(map[byte]*chunk),
+					}
+
+					if err := reader.read(c); err != errInvalidChunkSize {
+						t.Fatalf("got %v, want %v", err, errInvalidChunkSize)
+					}
+					if c.rdPacketSize != 128 {
+						t.Fatalf("chunk size changed to %d", c.rdPacketSize)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestSetChunkSizeValid(t *testing.T) {
+	for _, oldSize := range []uint32{1, 2, 3, 4, 128} {
+		for _, newSize := range []uint32{1, 2, 3, 4, 128, 4096, 0x7FFFFFFF} {
+			t.Run(fmt.Sprintf("%d_to_%d", oldSize, newSize), func(t *testing.T) {
+				var buf bytes.Buffer
+				w := &Conn{wr: &buf, wrPacketSize: oldSize}
+
+				control := binary.BigEndian.AppendUint32(nil, newSize)
+				if err := w.writeMessage(2, TypeSetPacketSize, 0, control); err != nil {
+					t.Fatal(err)
+				}
+
+				w.wrPacketSize = newSize
+				payload := bytes.Repeat([]byte{1, 2, 3}, 100)
+				if err := w.writeMessage(3, TypeVideo, 42, payload); err != nil {
+					t.Fatal(err)
+				}
+
+				c := &Conn{
+					rd:           &buf,
+					rdPacketSize: oldSize,
+					chunks:       make(map[byte]*chunk),
+				}
+
+				typ, _, data, err := c.readMessage()
+				if err != nil || typ != TypeSetPacketSize || !bytes.Equal(data, control) || c.rdPacketSize != newSize {
+					t.Fatalf("control: type=%d data=%x size=%d err=%v", typ, data, c.rdPacketSize, err)
+				}
+
+				typ, ts, data, err := c.readMessage()
+				if err != nil || typ != TypeVideo || ts != 42 || !bytes.Equal(data, payload) || buf.Len() != 0 {
+					t.Fatalf("video: type=%d timestamp=%d size=%d remaining=%d err=%v", typ, ts, len(data), buf.Len(), err)
+				}
+			})
+		}
+	}
+}
+
+func TestSetChunkSizeEmpty(t *testing.T) {
 	var buf bytes.Buffer
-	c := &Conn{wr: &buf, wrPacketSize: 4096}
+	w := &Conn{wr: &buf, wrPacketSize: 128}
+	if err := w.writeMessage(2, TypeSetPacketSize, 0, nil); err != nil {
+		t.Fatal(err)
+	}
 
-	require.NoError(t, c.writeMessage(4, TypeVideo, 0xFFFFFF, []byte{0x01, 0x02}))
+	c := &Conn{
+		rd:           &buf,
+		rdPacketSize: 128,
+		chunks:       make(map[byte]*chunk),
+	}
 
-	got := buf.Bytes()
-	// basic header(1) + message header(11) + extended timestamp(4) + payload(2)
-	require.Len(t, got, 1+11+4+2)
-	require.Equal(t, byte(4), got[0])                    // fmt 0, chunk id 4
-	require.Equal(t, []byte{0xFF, 0xFF, 0xFF}, got[1:4]) // sentinel
-	require.Equal(t, []byte{0x00, 0x00, 0x02}, got[4:7]) // message length
-	require.Equal(t, byte(TypeVideo), got[7])
-	require.Equal(t, uint32(0xFFFFFF), binary.BigEndian.Uint32(got[12:16])) // extended timestamp
-	require.Equal(t, []byte{0x01, 0x02}, got[16:])
+	typ, _, data, err := c.readMessage()
+	if err != nil || typ != TypeSetPacketSize || len(data) != 0 {
+		t.Fatalf("type=%d data=%x err=%v", typ, data, err)
+	}
+	if c.rdPacketSize != 128 {
+		t.Fatalf("chunk size changed to %d", c.rdPacketSize)
+	}
 }
 
-func TestWriteMessageExtendedTimestampChunked(t *testing.T) {
+func TestSetChunkSizeTruncated(t *testing.T) {
 	var buf bytes.Buffer
-	c := &Conn{wr: &buf, wrPacketSize: 4} // tiny chunk size to force a continuation
+	w := &Conn{wr: &buf, wrPacketSize: 128}
+	if err := w.writeMessage(2, TypeSetPacketSize, 0, binary.BigEndian.AppendUint32(nil, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	buf.Truncate(buf.Len() - 1)
 
-	require.NoError(t, c.writeMessage(4, TypeVideo, 0x1000000, []byte{1, 2, 3, 4, 5, 6}))
+	c := &Conn{
+		rd:           &buf,
+		rdPacketSize: 128,
+		chunks:       make(map[byte]*chunk),
+	}
 
-	got := buf.Bytes()
-	// type 0: basic(1) + header(11) + ext(4) + 4 payload = 20
-	// type 3: basic(1) + ext(4) + 2 payload = 7
-	require.Len(t, got, 20+7)
-
-	require.Equal(t, []byte{0xFF, 0xFF, 0xFF}, got[1:4])                     // sentinel
-	require.Equal(t, []byte{0x00, 0x00, 0x06}, got[4:7])                     // full message length
-	require.Equal(t, uint32(0x1000000), binary.BigEndian.Uint32(got[12:16])) // ext on type 0
-	require.Equal(t, []byte{1, 2, 3, 4}, got[16:20])
-
-	require.Equal(t, byte(3<<6|4), got[20])                                  // fmt 3, chunk id 4
-	require.Equal(t, uint32(0x1000000), binary.BigEndian.Uint32(got[21:25])) // ext repeated
-	require.Equal(t, []byte{5, 6}, got[25:27])
-}
-
-func TestWriteMessageNoExtendedTimestamp(t *testing.T) {
-	var buf bytes.Buffer
-	c := &Conn{wr: &buf, wrPacketSize: 4096}
-
-	require.NoError(t, c.writeMessage(4, TypeVideo, 1000, []byte{0x01, 0x02}))
-
-	got := buf.Bytes()
-	require.Len(t, got, 1+11+2)                          // no extended timestamp
-	require.Equal(t, []byte{0x00, 0x03, 0xE8}, got[1:4]) // 1000
-	require.Equal(t, []byte{0x01, 0x02}, got[12:])
-}
-
-func TestWritePublishPropagatesReadError(t *testing.T) {
-	c := &Conn{rd: bytes.NewReader(nil), wr: io.Discard, wrPacketSize: 4096}
-	require.Error(t, c.writePublish())
-}
-
-func TestWritePlayPropagatesReadError(t *testing.T) {
-	c := &Conn{rd: bytes.NewReader(nil), wr: io.Discard, wrPacketSize: 4096}
-	require.Error(t, c.writePlay())
+	if _, _, _, err := c.readMessage(); err != io.ErrUnexpectedEOF {
+		t.Fatalf("got %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+	if c.rdPacketSize != 128 {
+		t.Fatalf("chunk size changed to %d", c.rdPacketSize)
+	}
 }

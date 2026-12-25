@@ -427,7 +427,7 @@ Telegram: rtmps://xxx-x.rtmp.t.me/s/xxxxxxxxxx:xxxxxxxxxxxxxxxxxxxxxx</div>
 Setup Code: ${data.setup_code}</div>
 <div id="homekit-qrcode"></div>`;
 
-            new QRCode('homekit-qrcode', {text: setupURI, width: 128, height: 128});
+            new window.QRCode('homekit-qrcode', {text: setupURI, width: 128, height: 128});
         };
         document.head.appendChild(script);
     });

@@ -2,6 +2,8 @@ package rtsp
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/binary"
 	"io"
 	"net"
 	"slices"
@@ -11,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AlexxIT/go2rtc/pkg/aac"
 	"github.com/AlexxIT/go2rtc/pkg/core"
 	"github.com/AlexxIT/go2rtc/pkg/tcp"
+	"github.com/AlexxIT/go2rtc/pkg/transcode"
 	"github.com/pion/rtp"
 )
 
@@ -47,16 +51,21 @@ type fakeCamera struct {
 	played   chan int     // session index after PLAY
 	rtp      chan fakeRTP // backchannel RTP received by the camera
 
+	sdp         string
 	rejectSetup int // session index that fails on SETUP, -1 for none
 }
 
 func newFakeCamera(t *testing.T, rejectSetup int) *fakeCamera {
+	return newFakeCameraWithSDP(t, rejectSetup, backchannelSDP)
+}
+
+func newFakeCameraWithSDP(t *testing.T, rejectSetup int, sdp string) *fakeCamera {
 	ln, err := net.Listen("tcp", "localhost:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	cam := &fakeCamera{ln: ln, played: make(chan int, 10), rtp: make(chan fakeRTP, 10), rejectSetup: rejectSetup}
+	cam := &fakeCamera{ln: ln, played: make(chan int, 10), rtp: make(chan fakeRTP, 10), rejectSetup: rejectSetup, sdp: sdp}
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -98,6 +107,9 @@ func (cam *fakeCamera) handle(conn net.Conn, i int) {
 			if _, err = io.ReadFull(r, data); err != nil {
 				return
 			}
+			if header[1]%2 != 0 {
+				continue
+			} // RTCP sender reports use the paired channel.
 			cam.rtp <- fakeRTP{session: i, channel: header[1], data: data}
 			continue
 		}
@@ -117,7 +129,7 @@ func (cam *fakeCamera) handle(conn net.Conn, i int) {
 			res = "RTSP/1.0 453 Not Enough Bandwidth\r\nCSeq: " + req.Header.Get("CSeq") + "\r\n\r\n"
 		case req.Method == MethodDescribe:
 			res += "Content-Type: application/sdp\r\nContent-Length: " +
-				strconv.Itoa(len(backchannelSDP)) + "\r\n\r\n" + backchannelSDP
+				strconv.Itoa(len(cam.sdp)) + "\r\n\r\n" + cam.sdp
 		case req.Method == MethodSetup:
 			transport := req.Header.Get("Transport")
 			if strings.HasSuffix(req.URL.Path, "trackID=1") {
@@ -593,5 +605,256 @@ func TestSetupChannelsFailedSetup(t *testing.T) {
 	}
 	if _, ok := client.setupChannels[media]; ok {
 		t.Fatal("failed SETUP was cached")
+	}
+}
+
+func TestBackchannelTranscode(t *testing.T) {
+	// Adding a microphone before PLAY uses the main session. Adding it
+	// after PLAY exercises the independently negotiated backchannel.
+	for _, separate := range []bool{false, true} {
+		name := "main session"
+		if separate {
+			name = "separate session"
+		}
+		t.Run(name, func(t *testing.T) {
+			cam := newFakeCamera(t, -1)
+			defer cam.ln.Close()
+			client := NewClient("rtsp://" + cam.ln.Addr().String() + "/stream")
+			client.Backchannel = true
+			if err := client.Dial(); err != nil {
+				t.Fatal(err)
+			}
+			defer client.Stop()
+			if err := client.Describe(); err != nil {
+				t.Fatal(err)
+			}
+			video, audio := client.Medias[0], client.Medias[1]
+			if video.AllowTranscode || !audio.AllowTranscode {
+				t.Fatal("only outgoing audio should enable transcoding")
+			}
+			if _, err := client.GetTrack(video, video.Codecs[0]); err != nil {
+				t.Fatal(err)
+			}
+			if separate {
+				go func() { _ = client.Start() }()
+				if got := waitPlayed(t, cam); got != 0 {
+					t.Fatalf("initial PLAY session = %d", got)
+				}
+			}
+			// The fake camera advertises PCMU/8000, not this PCM format.
+			mic := core.NewReceiver(nil, &core.Codec{Name: core.CodecPCML, ClockRate: 16000, PayloadType: core.PayloadTypeRAW})
+			if err := client.AddTrack(audio, audio.Codecs[0], mic); err != nil {
+				t.Fatal(err)
+			}
+			wantSession := 1
+			if !separate {
+				wantSession = 0
+				go func() { _ = client.Start() }()
+			}
+			if got := waitPlayed(t, cam); got != wantSession {
+				t.Fatalf("PLAY session = %d, want %d", got, wantSession)
+			}
+			// Send 20 ms of PCM16 silence per packet. Retry until PLAY is
+			// processed and check the converted RTP on the camera side.
+			for seq := range uint16(200) {
+				mic.Input(&rtp.Packet{Header: rtp.Header{Marker: true, SequenceNumber: seq}, Payload: make([]byte, 640)})
+				select {
+				case frame := <-cam.rtp:
+					var packet rtp.Packet
+					if err := packet.Unmarshal(frame.data); err != nil {
+						t.Fatal(err)
+					}
+					if frame.session != wantSession || frame.channel != fakeBackchannelChannel || packet.PayloadType != 0 || len(packet.Payload) != 160 {
+						t.Fatalf("unexpected backchannel packet: session=%d channel=%d PT=%d size=%d", frame.session, frame.channel, packet.PayloadType, len(packet.Payload))
+					}
+					for _, b := range packet.Payload {
+						if b != 0xff {
+							t.Fatal("expected PCMU silence")
+						}
+					}
+					return
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+			t.Fatal("backchannel RTP timeout")
+		})
+	}
+}
+
+func TestG722Backchannel(t *testing.T) {
+	wide := &core.Codec{Name: core.CodecG722, ClockRate: 8000, PayloadType: 9}
+	narrow := &core.Codec{Name: core.CodecPCMU, ClockRate: 8000}
+	wideSDP := strings.Replace(backchannelSDP, "m=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000", "m=audio 0 RTP/AVP 9\r\na=rtpmap:9 G722/8000", 1)
+	for _, tt := range []struct {
+		src, dst *core.Codec
+		sdp      string
+		payload  []byte
+	}{
+		{narrow, wide, wideSDP, bytes.Repeat([]byte{0xff}, 160)},
+		{wide, narrow, backchannelSDP, bytes.Repeat([]byte{0x55}, 160)},
+	} {
+		for _, separate := range []bool{false, true} {
+			name := tt.src.Name + " to " + tt.dst.Name + "/main"
+			if separate {
+				name = tt.src.Name + " to " + tt.dst.Name + "/separate"
+			}
+			t.Run(name, func(t *testing.T) {
+				cam := newFakeCameraWithSDP(t, -1, tt.sdp)
+				defer cam.ln.Close()
+				client := NewClient("rtsp://" + cam.ln.Addr().String() + "/stream")
+				client.Backchannel = true
+				if err := client.Dial(); err != nil {
+					t.Fatal(err)
+				}
+				defer client.Stop()
+				if err := client.Describe(); err != nil {
+					t.Fatal(err)
+				}
+				video, audio := client.Medias[0], client.Medias[1]
+				if _, err := client.GetTrack(video, video.Codecs[0]); err != nil {
+					t.Fatal(err)
+				}
+				if separate {
+					go func() { _ = client.Start() }()
+					if got := waitPlayed(t, cam); got != 0 {
+						t.Fatalf("initial PLAY session = %d", got)
+					}
+				}
+				dst := transcode.MatchCodec(audio, tt.src)
+				if dst == nil || dst.Name != tt.dst.Name || dst.PayloadType != tt.dst.PayloadType {
+					t.Fatalf("unexpected backchannel codec: %v", dst)
+				}
+				mic := core.NewReceiver(nil, tt.src)
+				if err := client.AddTrack(audio, dst, mic); err != nil {
+					t.Fatal(err)
+				}
+				wantSession := 1
+				if !separate {
+					wantSession = 0
+					go func() { _ = client.Start() }()
+				}
+				if got := waitPlayed(t, cam); got != wantSession {
+					t.Fatalf("PLAY session = %d, want %d", got, wantSession)
+				}
+				want := transcode.Bytes(dst, tt.src)(tt.payload)
+				for seq := range uint16(200) {
+					mic.Input(&rtp.Packet{Header: rtp.Header{Version: 2, Marker: true, SequenceNumber: seq}, Payload: tt.payload})
+					select {
+					case frame := <-cam.rtp:
+						var p rtp.Packet
+						if err := p.Unmarshal(frame.data); err != nil {
+							t.Fatal(err)
+						}
+						if frame.session != wantSession || frame.channel != fakeBackchannelChannel || p.PayloadType != dst.PayloadType || !bytes.Equal(p.Payload, want) {
+							t.Fatalf("unexpected RTP: session=%d channel=%d PT=%d size=%d", frame.session, frame.channel, p.PayloadType, len(p.Payload))
+						}
+						return
+					case <-time.After(20 * time.Millisecond):
+					}
+				}
+				t.Fatal("backchannel RTP timeout")
+			})
+		}
+	}
+}
+
+func TestAACBackchannel(t *testing.T) {
+	// The camera requires AAC-LC/16000, while the browser sends PCMU/8000.
+	sdp := strings.Replace(backchannelSDP,
+		"m=audio 0 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000",
+		"m=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/16000/1\r\na=fmtp:97 "+aac.FMTP+"1408", 1)
+
+	for _, separate := range []bool{false, true} {
+		name := "main"
+		if separate {
+			name = "separate"
+		}
+		t.Run(name, func(t *testing.T) {
+			cam := newFakeCameraWithSDP(t, -1, sdp)
+			defer cam.ln.Close()
+			client := NewClient("rtsp://" + cam.ln.Addr().String() + "/stream")
+			client.Backchannel = true
+			if err := client.Dial(); err != nil {
+				t.Fatal(err)
+			}
+			defer client.Stop()
+			if err := client.Describe(); err != nil {
+				t.Fatal(err)
+			}
+			video, audio := client.Medias[0], client.Medias[1]
+			if _, err := client.GetTrack(video, video.Codecs[0]); err != nil {
+				t.Fatal(err)
+			}
+
+			if separate {
+				go func() { _ = client.Start() }()
+				if got := waitPlayed(t, cam); got != 0 {
+					t.Fatalf("initial PLAY session = %d", got)
+				}
+			}
+
+			src := &core.Codec{Name: core.CodecPCMU, ClockRate: 8000, PayloadType: 0}
+			dst := transcode.MatchCodec(audio, src)
+			if dst == nil || dst.Name != core.CodecAAC || dst.ClockRate != 16000 || dst.PayloadType != 97 {
+				t.Fatalf("unexpected backchannel codec: %v", dst)
+			}
+			decoder, err := aac.NewDecoder(aac.LCConfig(dst))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			mic := core.NewReceiver(nil, src)
+			if err := client.AddTrack(audio, dst, mic); err != nil {
+				t.Fatal(err)
+			}
+			wantSession := 1
+			if !separate {
+				wantSession = 0
+				go func() { _ = client.Start() }()
+			}
+			if got := waitPlayed(t, cam); got != wantSession {
+				t.Fatalf("PLAY session = %d, want %d", got, wantSession)
+			}
+
+			// Check real RTP on the camera side, including the AU header and
+			// decoded sample count. Each input packet contains 20 ms of G.711.
+			var prev rtp.Packet
+			var count int
+			for seq := range uint16(200) {
+				mic.Input(&rtp.Packet{
+					Header:  rtp.Header{Version: 2, Marker: true, SequenceNumber: seq},
+					Payload: bytes.Repeat([]byte{0xff}, 160),
+				})
+				select {
+				case frame := <-cam.rtp:
+					var p rtp.Packet
+					if err := p.Unmarshal(frame.data); err != nil {
+						t.Fatal(err)
+					}
+					if frame.session != wantSession || frame.channel != fakeBackchannelChannel ||
+						p.PayloadType != 97 || !p.Marker || p.SSRC == 0 {
+						t.Fatalf("unexpected RTP: session=%d channel=%d header=%+v", frame.session, frame.channel, p.Header)
+					}
+					if len(p.Payload) < 4 || binary.BigEndian.Uint16(p.Payload) != 16 ||
+						int(binary.BigEndian.Uint16(p.Payload[2:])>>3) != len(p.Payload)-4 {
+						t.Fatal("invalid AAC AU header")
+					}
+					samples, err := decoder.Decode(nil, p.Payload[4:])
+					if err != nil || len(samples) != aac.AUTime {
+						t.Fatalf("invalid AAC access unit: %v", err)
+					}
+					if count != 0 {
+						if p.Timestamp-prev.Timestamp != aac.AUTime || p.SequenceNumber-prev.SequenceNumber != 1 || p.SSRC != prev.SSRC {
+							t.Fatal("invalid AAC RTP clock or sequence")
+						}
+						return
+					}
+					prev = p
+					count++
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+			t.Fatal("AAC backchannel RTP timeout")
+		})
 	}
 }
